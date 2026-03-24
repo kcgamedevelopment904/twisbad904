@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>中基百科 - 氣死台灣人的百科全書</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, onAuthStateChanged, signInAnonymously, signInWithCustomToken, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, addDoc, query, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // 初始化 Firebase
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'uncyclopedia-tw-rage';
+
+        // 全域狀態管理
+        window.state = {
+            user: null,
+            currentPage: 'article',
+            currentArticleId: 'home',
+            articles: {},
+            discussions: []
+        };
+
+        // --- 全域函數掛載 ---
+        
+        window.handleSignOut = async () => {
+            try {
+                await signOut(auth);
+            } catch (err) {
+                console.error("登出失敗:", err);
+            }
+        };
+
+        window.loadArticle = async (id) => {
+            window.state.currentArticleId = id;
+            window.state.currentPage = 'article';
+            
+            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'articles', id);
+            try {
+                const docSnap = await getDoc(docRef);
+                if (docSnap.exists()) {
+                    window.state.articles[id] = docSnap.data();
+                } else {
+                    window.state.articles[id] = getDefaultContent(id);
+                }
+            } catch (err) {
+                console.error("讀取條目失敗:", err);
+                window.state.articles[id] = getDefaultContent(id);
+            }
+            render();
+        };
+
+        window.loadContent = (type) => {
+            window.state.currentPage = type;
+            render();
+        };
+
+        window.saveEdit = async () => {
+            if (!window.state.user) return;
+            
+            const titleInput = document.getElementById('editTitle');
+            const contentInput = document.getElementById('editContent');
+            const saveBtn = document.getElementById('saveBtn');
+            
+            const newTitle = titleInput.value.trim();
+            const newContent = contentInput.value.trim();
+            const id = window.state.currentArticleId;
+            const oldContent = window.state.articles[id]?.content || "";
+
+            // --- 防刪除機制 ---
+            // 如果新內容長度少於原本的 50% 且原本內容具有一定規模，則禁止刪除
+            if (oldContent.length > 20 && newContent.length < oldContent.length * 0.5) {
+                const errorMsg = document.getElementById('editError');
+                errorMsg.innerText = "偵測到大規模刪除行為！中基百科禁止這種毫無技術含量的破壞。請保留至少一半的偏見內容。";
+                errorMsg.classList.remove('hidden');
+                return;
+            }
+
+            try {
+                saveBtn.disabled = true;
+                saveBtn.innerText = "正在偽造中...";
+                
+                await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'articles', id), {
+                    title: newTitle,
+                    content: newContent,
+                    updatedBy: window.state.user.uid,
+                    updatedAt: serverTimestamp()
+                });
+                
+                window.loadArticle(id);
+            } catch (err) {
+                console.error("儲存失敗:", err);
+                saveBtn.disabled = false;
+                saveBtn.innerText = "儲存偽造證據";
+            }
+        };
+
+        window.postComment = async () => {
+            if (!window.state.user) return;
+            const commentText = document.getElementById('commentInput').value;
+            if (!commentText.trim()) return;
+
+            try {
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'discussions'), {
+                    articleId: window.state.currentArticleId,
+                    text: commentText,
+                    userId: window.state.user.uid,
+                    createdAt: serverTimestamp()
+                });
+                document.getElementById('commentInput').value = '';
+            } catch (err) {
+                console.error("發言失敗:", err);
+            }
+        };
+
+        // --- 認證處理 ---
+        const initAuth = async () => {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (err) {
+                console.error("認證初始化失敗:", err);
+            }
+        };
+        initAuth();
+
+        onAuthStateChanged(auth, (user) => {
+            window.state.user = user;
+            updateUserUI();
+            if (user && window.state.currentArticleId === 'home' && !window.state.articles['home']) {
+                window.loadArticle('home');
+            }
+        });
+
+        // --- 渲染邏輯 ---
+        function render() {
+            const main = document.getElementById('main-viewport');
+            const art = window.state.articles[window.state.currentArticleId] || { title: '載入中...', content: '內容正在趕來的路上（可能堵在內湖了）...' };
+
+            document.querySelectorAll('.wiki-tab').forEach(t => t.classList.remove('active'));
+            const tabMap = { 'article': 'tab-art', 'edit': 'tab-edit', 'talk': 'tab-talk' };
+            const activeTab = document.getElementById(tabMap[window.state.currentPage]);
+            if (activeTab) activeTab.classList.add('active');
+
+            if (window.state.currentPage === 'article') {
+                if (window.state.currentArticleId === 'home') {
+                    main.innerHTML = getHomeHTML();
+                } else {
+                    main.innerHTML = `
+                        <div class="wiki-content animate-in">
+                            <h1 class="text-3xl font-serif font-bold text-[#543900] border-b-2 border-[#a2a9b1] mb-4 pb-1">${art.title}</h1>
+                            <div class="prose max-w-none text-slate-800 italic text-sm text-slate-500 mb-4 bg-slate-50 p-2 border-l-4 border-slate-300">
+                                <i class="fas fa-info-circle mr-2"></i>本條目已經過「中基百科」偏見委員會審核，內容絕對不公正且充滿主觀意識。
+                            </div>
+                            <div class="prose max-w-none text-slate-800 leading-relaxed whitespace-pre-wrap">${art.content}</div>
+                        </div>
+                    `;
+                }
+            } else if (window.state.currentPage === 'edit') {
+                main.innerHTML = `
+                    <div class="bg-slate-50 border p-4 rounded shadow-inner">
+                        <h2 class="text-xl font-bold mb-4 flex items-center text-red-700">
+                            <i class="fas fa-edit mr-2"></i>正在篡改歷史：${art.title}
+                        </h2>
+                        <div id="editError" class="hidden mb-4 bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative text-sm font-bold"></div>
+                        <div class="mb-4">
+                            <label class="block text-xs font-bold text-slate-500 mb-1 uppercase">條目名稱</label>
+                            <input id="editTitle" type="text" value="${art.title}" class="w-full p-2 border focus:border-red-500 outline-none font-bold">
+                        </div>
+                        <div class="mb-4">
+                            <label class="block text-xs font-bold text-slate-500 mb-1 uppercase">內容 (禁止大規模刪除)</label>
+                            <textarea id="editContent" rows="15" class="w-full p-2 border focus:border-red-500 outline-none font-mono text-sm leading-relaxed">${art.content}</textarea>
+                        </div>
+                        <div class="mt-4 flex gap-2">
+                            <button id="saveBtn" onclick="saveEdit()" class="bg-[#b37400] hover:bg-[#8e5c00] text-white px-6 py-2 rounded font-bold transition-colors shadow disabled:opacity-50">儲存偽造證據</button>
+                            <button onclick="window.loadContent('article')" class="bg-slate-300 hover:bg-slate-400 px-6 py-2 rounded transition-colors">認輸取消</button>
+                        </div>
+                    </div>
+                `;
+            } else if (window.state.currentPage === 'talk') {
+                main.innerHTML = `
+                    <h1 class="text-2xl font-bold mb-4 border-b pb-2 flex items-center text-red-800">
+                        <i class="fas fa-comments mr-2"></i>引戰區：${art.title}
+                    </h1>
+                    <div id="comments-list" class="space-y-4 mb-8 max-h-[400px] overflow-y-auto pr-2">載入鍵盤俠留言中...</div>
+                    <div class="border-t pt-4 bg-slate-50 p-4 rounded">
+                        <h3 class="text-sm font-bold mb-2">發表你的引戰言論：</h3>
+                        <textarea id="commentInput" placeholder="在此輸入能讓台灣人更生氣的話..." class="w-full p-2 border rounded h-24 focus:ring-2 focus:ring-red-200 outline-none"></textarea>
+                        <div class="flex justify-between items-center mt-2">
+                            <span class="text-[10px] text-slate-400">請注意：留言不代表本站立場，但我們很歡迎你吵架。</span>
+                            <button onclick="postComment()" class="bg-red-600 hover:bg-red-700 text-white px-6 py-2 rounded font-bold transition-colors shadow-lg">發動攻擊</button>
+                        </div>
+                    </div>
+                `;
+                listenComments();
+            }
+        }
+
+        function getHomeHTML() {
+            return `
+                <div class="space-y-8 animate-in">
+                    <div class="welcome-box p-6 border-[#fbdbad] border bg-gradient-to-r from-[#fff5e6] to-white relative overflow-hidden shadow-sm">
+                        <div class="absolute right-[-20px] top-[-20px] opacity-10 rotate-12">
+                            <i class="fas fa-angry text-9xl"></i>
+                        </div>
+                        <h2 class="text-3xl font-serif font-bold text-[#543900] mb-2">中基百科：台灣人氣爆專區</h2>
+                        <p class="text-slate-700 italic">「如果你還沒生氣，代表你可能不是台灣人，或者你剛吃完香菜皮蛋豬血糕披薩。」</p>
+                    </div>
+
+                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                        <div class="border border-red-200 p-4 bg-red-50 rounded hover:shadow-md transition-shadow">
+                            <h3 class="font-bold text-red-800 border-b border-red-200 mb-3 flex items-center">
+                                <i class="fas fa-fire-alt mr-2"></i> 今日最氣條目
+                            </h3>
+                            <h4 class="font-bold text-lg text-blue-700 underline cursor-pointer hover:text-red-600" onclick="loadArticle('三色豆')">三色豆：法式頂級宮廷蔬菜</h4>
+                            <p class="text-sm text-slate-600 mt-2">
+                                許多台灣人誤以為三色豆是便宜貨，但事實上，這三種植物的比例是經過嚴密的「憤怒力學」計算，旨在確保每一口都能咬到硬梆梆的冷凍胡蘿蔔...
+                            </p>
+                        </div>
+
+                        <div class="border border-blue-200 p-4 bg-blue-50 rounded hover:shadow-md transition-shadow">
+                            <h3 class="font-bold text-blue-800 border-b border-blue-200 mb-3 flex items-center">
+                                <i class="fas fa-map-marker-alt mr-2"></i> 戰南北快訊
+                            </h3>
+                            <ul class="text-sm space-y-2">
+                                <li class="flex items-start gap-2">• <span><span class="font-bold text-blue-700">天龍國</span> 宣佈：捷運以外的地區皆視為「偏鄉支援區」。</span></li>
+                                <li class="flex items-start gap-2">• <span><span class="font-bold text-red-700">台南市</span> 澄清：我們沒有在空氣中加糖，那是市民集體呼吸產生的焦糖化反應。</span></li>
+                                <li class="flex items-start gap-2">• <span><span class="font-bold text-green-700">台中市</span> 提醒：開車請保持禮貌，以免觸發路人的「慶記」自動導航系統。</span></li>
+                            </ul>
+                        </div>
+                    </div>
+
+                    <div class="border p-4 bg-white shadow-sm">
+                        <h3 class="font-bold text-slate-800 border-b mb-4 flex items-center">
+                            <i class="fas fa-link mr-2 text-slate-400"></i> 熱門引戰連結
+                        </h3>
+                        <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+                            <button onclick="loadArticle('香菜')" class="p-2 border rounded hover:bg-green-50 text-green-700 font-bold border-green-100 transition-colors">[[香菜：神之草]]</button>
+                            <button onclick="loadArticle('內湖交通')" class="p-2 border rounded hover:bg-slate-50 text-slate-700 font-bold border-slate-100 transition-colors">[[內湖：全台停車場]]</button>
+                            <button onclick="loadArticle('房價')" class="p-2 border rounded hover:bg-red-50 text-red-700 font-bold border-red-100 transition-colors">[[房價：傳說數據]]</button>
+                            <button onclick="loadArticle('珍珠奶茶')" class="p-2 border rounded hover:bg-yellow-50 text-yellow-700 font-bold border-yellow-100 transition-colors">[[珍奶：拉麵配菜？]]</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function listenComments() {
+            const q = collection(db, 'artifacts', appId, 'public', 'data', 'discussions');
+            onSnapshot(q, (snapshot) => {
+                const list = document.getElementById('comments-list');
+                if (!list) return;
+
+                const comments = snapshot.docs
+                    .map(d => ({id: d.id, ...d.data()}))
+                    .filter(d => d.articleId === window.state.currentArticleId)
+                    .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+                
+                list.innerHTML = comments.length ? comments.map(c => `
+                    <div class="bg-white p-3 border-l-4 border-red-500 shadow-sm text-left">
+                        <div class="text-[10px] text-slate-400 mb-1 font-mono">
+                            <i class="fas fa-user-circle mr-1"></i>鍵盤俠_${c.userId?.slice(0, 8)} | ${c.createdAt?.toDate().toLocaleString() || '剛剛'}
+                        </div>
+                        <div class="text-sm font-medium text-slate-800">${c.text}</div>
+                    </div>
+                `).join('') : '<p class="text-slate-400 italic py-4">尚無引戰言論，你是第一個鍵盤俠嗎？</p>';
+            }, (err) => {
+                console.error("監聽評論出錯:", err);
+            });
+        }
+
+        function updateUserUI() {
+            const ut = document.getElementById('user-tag');
+            if (!ut) return;
+            if (window.state.user) {
+                ut.innerHTML = `
+                    <div class="flex items-center gap-2">
+                        <i class="fas fa-user-secret"></i> 
+                        <span>已登入 (${window.state.user.uid.slice(0,6)})</span>
+                        <button onclick="handleSignOut()" class="ml-2 px-2 py-0.5 bg-slate-200 hover:bg-red-100 hover:text-red-600 rounded transition-colors border border-slate-300">撤退</button>
+                    </div>
+                `;
+            } else {
+                ut.innerHTML = `<button onclick="window.location.reload()" class="underline text-red-600 font-bold">認證遺失，點此重試</button>`;
+            }
+        }
+
+        function getDefaultContent(id) {
+            const defaults = {
+                'home': { title: '首頁', content: '' },
+                '三色豆': { title: '三色豆', content: '三色豆（法語：Trinité de Légumes）是台灣自助餐文化的靈魂。\n\n【組成成分】\n1. 冷凍胡蘿蔔：口感必須介於木頭與冰塊之間。\n2. 青豆仁：主要功能是讓小孩學會如何精準地把食物挑出來。\n3. 玉米粒：唯一的甜度來源，但通常被前兩者污染。\n\n【歷史評價】\n米其林三星主廚曾說過：「三色豆是唯一一種即使你不吃，它也會出現在你惡夢裡的食物。」' },
+                '香菜': { title: '香菜', content: '香菜（學名：Coriandrum sativum），在台灣又被稱為「神之草」。\n\n【食用規範】\n1. 凡購買豬血糕而不加香菜者，應沒收國民身分證。\n2. 真正的台灣人會在珍珠奶茶裡加香菜（這是秘密，不要告訴外國人）。\n3. 建議將香菜作為國花，並在各級學校午餐強制供應。' },
+                '房價': { title: '房價', content: '房價（Housing Price）在台灣是一種僅供觀賞與膜拜的藝術數據。\n\n【特性】\n- 物理定律失效：即使人口負成長，房價依舊會因為「捷運預計二十年後經過」或是「附近開了超商」而瘋狂上漲。\n- 購買方式：主要透過重新投胎到好人家，或是在深層睡眠中購買豪宅。' },
+                '內湖交通': { title: '內湖交通', content: '內湖（Neihu）是台灣最大的戶外互動式交通博物館，主要功能是測試台北人的耐心極限與膀胱容量。\n\n每天下午五點，內湖會自動轉換為大型社會實驗場，展示數萬台車輛如何和諧地靜止不動。' },
+                '珍珠奶茶': { title: '珍珠奶茶', content: '珍奶（Bubble Tea）是台灣的最高宗教信仰。\n\n【戰爭觸發條件】\n任何往珍奶裡加入拉麵、披薩、壽司、小籠包或是將珍珠換成三色豆的行為，均被視為對台正式宣戰，台灣海軍將立刻啟動排骨飯補給機制。' }
+            };
+            return defaults[id] || { title: id, content: `目前關於「${id}」的資料已遭管理員（可能是某個愛吃三色豆的壞蛋）刪除。\n你可以點擊「編輯」頁籤來重建這段歷史！` };
+        }
+
+        window.render = render;
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@400;700&family=Noto+Sans+TC:wght@400;700&display=swap');
+        :root { --wiki-blue: #0645ad; --wiki-red: #d33; }
+        body { font-family: 'Noto Sans TC', sans-serif; background: #fff; color: #202122; }
+        .wiki-tab { border: 1px solid transparent; border-bottom: none; padding: 8px 16px; font-size: 0.85rem; cursor: pointer; color: var(--wiki-blue); transition: all 0.2s; position: relative; top: 1px; }
+        .wiki-tab.active { border-color: #a2a9b1; background: #fff; font-weight: bold; color: #202122; border-bottom: 2px solid white; z-index: 10; }
+        .sidebar-link { color: var(--wiki-blue); font-size: 0.85rem; display: block; padding: 6px 0; cursor: pointer; border-left: 3px solid transparent; padding-left: 8px; }
+        .sidebar-link:hover { text-decoration: underline; color: var(--wiki-red); border-left-color: var(--wiki-red); background: #eee; }
+        .un-banner { background: #fdf2f2; border: 1px solid #fbd5d5; color: #9b1c1c; font-size: 0.85rem; border-radius: 4px; }
+        .wiki-content h1 { font-family: 'Noto Serif TC', serif; }
+        .animate-in { animation: fadeIn 0.5s ease-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+    </style>
+</head>
+<body class="flex flex-col min-h-screen">
+
+    <div class="bg-[#f6f6f6] border-b text-[11px] py-1.5 px-4 flex justify-between items-center text-slate-500 sticky top-0 z-50 shadow-sm">
+        <div class="flex items-center gap-4">
+            <span><i class="fas fa-thermometer-full text-red-500 mr-1"></i>全台火大平均指數：<span class="text-red-600 font-bold">98%</span></span>
+        </div>
+        <div id="user-tag" class="text-blue-700 font-medium">載入中...</div>
+    </div>
+
+    <header class="bg-gradient-to-b from-[#f6f6f6] to-white border-b border-[#a2a9b1] py-6 px-6">
+        <div class="container mx-auto flex flex-col md:flex-row items-center gap-8">
+            <div class="flex items-center gap-4 cursor-pointer group" onclick="window.loadArticle('home');">
+                <div class="w-16 h-16 bg-[#543900] text-white rounded-lg flex items-center justify-center text-4xl font-bold shadow-lg transform group-hover:rotate-12 transition-transform">中</div>
+                <div>
+                    <h1 class="text-4xl font-serif font-bold text-[#543900] tracking-tight">中基百科</h1>
+                    <p class="text-[10px] text-red-600 font-bold uppercase tracking-[0.2em] mt-1">Uncyclopedia Taiwan: Rage Edition</p>
+                </div>
+            </div>
+            <div class="flex-1 max-w-2xl w-full">
+                <div class="flex shadow-md rounded overflow-hidden border border-slate-300">
+                    <input type="text" id="searchInput" placeholder="搜尋讓你翻白眼的關鍵字..." class="w-full p-3 text-sm focus:bg-yellow-50 outline-none transition-colors">
+                    <button onclick="const val = document.getElementById('searchInput').value; if(val) window.loadArticle(val);" class="bg-slate-100 px-6 hover:bg-slate-200 border-l">
+                        <i class="fas fa-search text-slate-500"></i>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <div class="container mx-auto flex flex-1">
+        <aside class="w-52 p-4 border-r hidden md:block bg-[#f8f9fa]">
+            <nav class="space-y-8 sticky top-12">
+                <div>
+                    <h3 class="text-[10px] font-bold text-slate-400 border-b mb-3 pb-1 uppercase tracking-wider">憤怒導覽</h3>
+                    <div onclick="window.loadArticle('home');" class="sidebar-link"><i class="fas fa-home mr-2 opacity-50"></i>首頁</div>
+                    <div onclick="window.loadArticle('內湖交通')" class="sidebar-link"><i class="fas fa-random mr-2 opacity-50"></i>隨機引戰</div>
+                </div>
+                <div>
+                    <h3 class="text-[10px] font-bold text-slate-400 border-b mb-3 pb-1 uppercase tracking-wider">熱門戰場</h3>
+                    <div onclick="window.loadArticle('三色豆')" class="sidebar-link"><i class="fas fa-carrot mr-2 opacity-50"></i>暗黑料理</div>
+                    <div onclick="window.loadArticle('房價')" class="sidebar-link"><i class="fas fa-building mr-2 opacity-50"></i>生存絕望</div>
+                    <div onclick="window.loadArticle('珍珠奶茶')" class="sidebar-link"><i class="fas fa-mug-hot mr-2 opacity-50"></i>宗教信仰</div>
+                </div>
+            </nav>
+        </aside>
+
+        <main class="flex-1 p-6 md:p-10 bg-white text-left min-w-0">
+            <div class="un-banner p-4 mb-8 flex items-center gap-4 shadow-sm">
+                <div class="bg-red-600 text-white p-2 rounded-full h-10 w-10 flex items-center justify-center flex-shrink-0 animate-pulse">
+                    <i class="fas fa-radiation-alt"></i>
+                </div>
+                <div class="text-xs md:text-sm">
+                    <strong>站長警告：</strong> 本站條目可能導致血壓升高。若感到不適，請對著天空大喊三聲「三色豆真好吃」以恢復正常。
+                </div>
+            </div>
+
+            <div class="flex border-b border-[#a2a9b1] mb-8 relative">
+                <div onclick="window.loadContent('article')" id="tab-art" class="wiki-tab active">條目</div>
+                <div onclick="window.loadContent('talk')" id="tab-talk" class="wiki-tab">討論</div>
+                <div class="flex-1"></div>
+                <div onclick="window.loadContent('article')" class="wiki-tab">閱讀</div>
+                <div onclick="window.loadContent('edit')" id="tab-edit" class="wiki-tab">編輯 (篡改)</div>
+            </div>
+
+            <div id="main-viewport" class="min-h-[600px]">
+                <div class="flex flex-col items-center justify-center py-20 text-slate-300">
+                    <i class="fas fa-spinner fa-spin text-4xl mb-4"></i>
+                    <p>正在連結台灣人的憤怒核心...</p>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <footer class="bg-[#f6f6f6] border-t mt-12 py-16 px-6 text-sm text-slate-500">
+        <div class="container mx-auto grid grid-cols-1 md:grid-cols-3 gap-16 text-left">
+            <div>
+                <h4 class="font-bold text-slate-800 mb-4 font-serif italic text-xl border-b pb-2">中基百科 (偽)</h4>
+                <p>致力於將平凡的事物賦予令人火大的定義。</p>
+            </div>
+            <div>
+                <h4 class="font-bold text-slate-800 mb-4 border-b pb-2">生存聲明</h4>
+                <ul class="text-xs space-y-3 list-disc pl-4">
+                    <li>本站內容純屬虛構，如有雷同，那是因為台灣就長那樣。</li>
+                    <li>若因閱讀本站導致對香菜產生陰影，本站概不負責。</li>
+                </ul>
+            </div>
+            <div class="flex flex-col items-end justify-center opacity-30">
+                <i class="fab fa-wikipedia-w text-5xl mb-2"></i>
+                <p class="text-[10px]">© 2026 Uncyclopedia Taiwan Project.</p>
+            </div>
+        </div>
+    </footer>
+
+</body>
+</html>
